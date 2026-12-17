@@ -50,6 +50,7 @@ void usage()
 	printf("ReadLBA:\t\trl  <BeginSec> <SectorLen> <File>\r\n");
 	printf("WriteLBA:\t\twl  <BeginSec> <File>\r\n");
 	printf("WriteLBA:\t\twlx  <PartitionName> <File>\r\n");
+	printf("WriteLBARange:\t\twlr  <BeginSec> <File> <FileSec> <Sectors|0> [skip-zero]\r\n");
 	printf("WriteGPT:\t\tgpt <gpt partition table>\r\n");
 	printf("WriteParameter:\t\tprm <parameter>\r\n");
 	printf("PrintPartition:\t\tppt \r\n");
@@ -2987,6 +2988,95 @@ Exit_WriteLBA:
 	return bSuccess;
 }
 
+static bool all_zero(const BYTE *p, size_t n)
+{
+	for (size_t i = 0; i < n; i++)
+		if (p[i])
+			return false;
+	return true;
+}
+
+bool write_lba_range(STRUCT_RKDEVICE_DESC &dev, UINT uiBegin, char *szFile, UINT uiFileSec, UINT uiSectors, bool bSkipZero)
+{
+	if (!check_device_type(dev, RKUSB_LOADER | RKUSB_MASKROM))
+		return false;
+	const int nSectorSize = 512;
+	BYTE pBuf[nSectorSize * DEFAULT_RW_LBA];
+	CRKUsbComm *pComm = NULL;
+	FILE *file = NULL;
+	bool bRet, bSuccess = false;
+	long long llFileSize, llStart, llTotal, llDone = 0, llWritten = 0;
+	int iLastPercent = -1;
+
+	pComm = new CRKUsbComm(dev, g_pLogObject, bRet);
+	if (!bRet) {
+		printf("Write LBA quit, creating comm object failed!\r\n");
+		goto Exit_WriteRange;
+	}
+	file = fopen(szFile, "rb");
+	if (!file) {
+		printf("Write LBA failed, err=%d, can't open file: %s\r\n", errno, szFile);
+		goto Exit_WriteRange;
+	}
+	fseeko(file, 0, SEEK_END);
+	llFileSize = ftello(file);
+	llStart = (long long)uiFileSec * nSectorSize;
+	if (llStart > llFileSize) {
+		printf("Write LBA failed: file offset is past the end of %s\r\n", szFile);
+		goto Exit_WriteRange;
+	}
+	llTotal = llFileSize - llStart;
+	if (uiSectors && (long long)uiSectors * nSectorSize < llTotal)
+		llTotal = (long long)uiSectors * nSectorSize;
+	fseeko(file, llStart, SEEK_SET);
+
+	while (llDone < llTotal) {
+		long long llWant = llTotal - llDone;
+		size_t nRead;
+		UINT uiLen;
+		int iPercent;
+		if (llWant > (long long)sizeof(pBuf))
+			llWant = sizeof(pBuf);
+		memset(pBuf, 0, sizeof(pBuf));
+		nRead = fread(pBuf, 1, (size_t)llWant, file);
+		if (nRead != (size_t)llWant) {
+			printf("Write LBA failed: short read from %s\r\n", szFile);
+			goto Exit_WriteRange;
+		}
+		uiLen = (UINT)((nRead + nSectorSize - 1) / nSectorSize);
+		if (!(bSkipZero && all_zero(pBuf, nRead))) {
+			int iRet = pComm->RKU_WriteLBA(uiBegin, uiLen, pBuf);
+			if (iRet != ERR_SUCCESS) {
+				if (g_pLogObject)
+					g_pLogObject->Record("Error: RKU_WriteLBA failed, err=%d", iRet);
+				printf("Write LBA failed!\r\n");
+				goto Exit_WriteRange;
+			}
+			llWritten += nRead;
+		}
+		uiBegin += uiLen;
+		llDone += nRead;
+		iPercent = (int)(llDone * 100 / llTotal);
+		if (iPercent != iLastPercent) {
+			if (iLastPercent >= 0) {
+				CURSOR_MOVEUP_LINE(1);
+				CURSOR_DEL_LINE;
+			}
+			printf("Write LBA range (%d%%)\r\n", iPercent);
+			iLastPercent = iPercent;
+		}
+	}
+	if (bSkipZero)
+		printf("Wrote %lld of %lld MB, skipped blocks of zeros\r\n", llWritten >> 20, llTotal >> 20);
+	bSuccess = true;
+Exit_WriteRange:
+	if (pComm)
+		delete pComm;
+	if (file)
+		fclose(file);
+	return bSuccess;
+}
+
 void split_item(STRING_VECTOR &vecItems, char *pszItems)
 {
 	string strItem;
@@ -3267,6 +3357,19 @@ bool handle_command(int argc, char* argv[], CRKScan *pScan)
 			}
 		} else
 			printf("Parameter of [WL] command is invalid, please check help!\r\n");
+	} else if(strcmp(strCmd.c_str(), "WLR") == 0) {
+		bool bSkipZero = (argc == 7 && strcmp(argv[6], "skip-zero") == 0);
+		if (argc == 6 || bSkipZero) {
+			char *pszEnd1, *pszEnd2, *pszEnd3;
+			UINT uiBegin = strtoul(argv[2], &pszEnd1, 0);
+			UINT uiFileSec = strtoul(argv[4], &pszEnd2, 0);
+			UINT uiSectors = strtoul(argv[5], &pszEnd3, 0);
+			if (*pszEnd1 || *pszEnd2 || *pszEnd3)
+				printf("Sector numbers are invalid, please check!\r\n");
+			else
+				bSuccess = write_lba_range(dev, uiBegin, argv[3], uiFileSec, uiSectors, bSkipZero);
+		} else
+			printf("Parameter of [WLR] command is invalid, please check help!\r\n");
 	} else if(strcmp(strCmd.c_str(), "WLX") == 0) {
 		if (argc == 4) {
 			bRet = read_gpt(dev, master_gpt);
